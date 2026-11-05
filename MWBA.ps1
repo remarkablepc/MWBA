@@ -444,6 +444,23 @@ function Triage-MWBA-BootCrash {
             Write-Host "   [OK] pending.xml neutralized." -ForegroundColor Green
         }
     }
+
+    # 4. Boot Driver Audit & Conflicting Filter Driver Quarantine
+    $auditScript = Join-Path $PSScriptRoot "Audit-BootDrivers.ps1"
+    if (Test-Path $auditScript) {
+        Write-Host "`n   [+] BOOT DRIVER CONFLICT AUDIT & QUARANTINE" -ForegroundColor Yellow
+        Write-Host "       Coexisting security filter drivers (McAfee, Kaspersky, Symantec, etc.) cause" -ForegroundColor DarkGray
+        Write-Host "       DRIVER_OVERRUN_STACK_BUFFER (0xF7) and infinite crash loops." -ForegroundColor DarkGray
+        $runAudit = Read-Host "   Run Driver Audit with automatic security filter driver quarantine? [Y/n]"
+        if ($runAudit -notmatch '^[Nn]') {
+            try {
+                & "$auditScript" -Target "$OfflineWindowsDrive\Windows" -Apply -QuarantineFilterDrivers
+                Write-Host "   [OK] Boot driver audit and quarantine completed." -ForegroundColor Green
+            } catch {
+                Write-MWBA "Driver audit error: $($_.Exception.Message)" 'WARN'
+            }
+        }
+    }
 }
 
 function Detect-MWBA-BootStatus {
@@ -1674,15 +1691,152 @@ function Check-DriveLetterSanity {
     Write-MWBA "Use diskpart to inspect volumes; ensure BCD device/osdevice map to the Windows volume."
 }
 
+function Disarm-MWBA-FailedSystemRestore {
+    param([string]$OfflineWindowsDrive = $Script:MWBA_OfflineWindowsDrive)
+    Write-MWBA "Disarm-MWBA-FailedSystemRestore: checking for stuck restore continuation and staging queues..."
+
+    $cleanDrive = $OfflineWindowsDrive.TrimEnd(':\') + ":"
+
+    # Check if standalone script exists in PSScriptRoot or current dir
+    $standalone = Join-Path $PSScriptRoot "Fix-FailedSystemRestore.ps1"
+    if (Test-Path $standalone) {
+        Write-MWBA "Invoking bundled Fix-FailedSystemRestore.ps1 on $cleanDrive..."
+        try {
+            & $standalone -TargetDrive $cleanDrive
+            return
+        } catch {
+            Write-MWBA "Fix-FailedSystemRestore.ps1 invocation error: $($_.Exception.Message). Falling back to internal engine." 'WARN'
+        }
+    }
+
+    # Internal native engine
+    $srDir = "$cleanDrive\System Volume Information\SystemRestore"
+    if (Test-Path $srDir) {
+        foreach ($target in @("DelayedOperations", "RestoreContinuationState", "FRStaging", "AppxStaging", "AppxProgramDataStaging", "ComPlusStaging", "WmiStaging")) {
+            $tPath = Join-Path $srDir $target
+            if (Test-Path $tPath) {
+                if ($Script:MWBA_DryRun) {
+                    Write-MWBA "DRYRUN: Disarm $tPath -> $target.mwba.bak"
+                } else {
+                    & takeown.exe /f "$tPath" /a /r /d y 2>$null | Out-Null
+                    & icacls.exe "$tPath" /grant "Administrators:(OI)(CI)F" /t /q 2>$null | Out-Null
+                    Rename-Item -Path $tPath -NewName "$target.mwba.bak" -Force -ErrorAction SilentlyContinue
+                    Write-MWBA "Disarmed restore staging queue: $target"
+                }
+            }
+        }
+        try {
+            $dynamicStaging = Get-ChildItem -Path $srDir -Directory -Filter "WinAppsStaging*" -ErrorAction SilentlyContinue
+            foreach ($ds in $dynamicStaging) {
+                if ($Script:MWBA_DryRun) {
+                    Write-MWBA "DRYRUN: Disarm dynamic staging $($ds.FullName)"
+                } else {
+                    & takeown.exe /f "$($ds.FullName)" /a /r /d y 2>$null | Out-Null
+                    & icacls.exe "$($ds.FullName)" /grant "Administrators:(OI)(CI)F" /t /q 2>$null | Out-Null
+                    Rename-Item -Path $ds.FullName -NewName "$($ds.Name).mwba.bak" -Force -ErrorAction SilentlyContinue
+                    Write-MWBA "Disarmed dynamic restore staging queue: $($ds.Name)"
+                }
+            }
+        } catch {}
+    }
+
+    # Defuse servicing locks
+    $winsxs = "$cleanDrive\Windows\WinSxS"
+    foreach ($xml in @("pending.xml", "cleanup.xml")) {
+        $xmlPath = Join-Path $winsxs $xml
+        if (Test-Path $xmlPath) {
+            if ($Script:MWBA_DryRun) {
+                Write-MWBA "DRYRUN: Rename $xmlPath -> $xml.mwba.bak"
+            } else {
+                & takeown.exe /f "$xmlPath" /a 2>$null | Out-Null
+                & icacls.exe "$xmlPath" /grant "Administrators:F" /q 2>$null | Out-Null
+                Rename-Item -Path $xmlPath -NewName "$xml.mwba.bak" -Force -ErrorAction SilentlyContinue
+                Write-MWBA "Defused stuck servicing transaction: $xml"
+            }
+        }
+    }
+
+    # Purge Fast Startup memory
+    $hiber = "$cleanDrive\hiberfil.sys"
+    if (Test-Path $hiber) {
+        if ($Script:MWBA_DryRun) {
+            Write-MWBA "DRYRUN: Purge corrupt Fast Startup memory $hiber"
+        } else {
+            & takeown.exe /f "$hiber" /a 2>$null | Out-Null
+            & icacls.exe "$hiber" /grant "Administrators:F" /q 2>$null | Out-Null
+            & attrib.exe -h -s -r "$hiber" 2>$null | Out-Null
+            Remove-Item -Path $hiber -Force -ErrorAction SilentlyContinue
+            & cmd.exe /c "del /f /q /a:h /a:s `"$hiber`"" 2>$null | Out-Null
+            Write-MWBA "Purged hiberfil.sys to enforce clean cold kernel initialization."
+        }
+    }
+
+    # Reset SOFTWARE hive restore status
+    $swHive = "$cleanDrive\Windows\System32\config\SOFTWARE"
+    if (Test-Path $swHive) {
+        $hiveKey = "MWBA_SW_RestoreInternal"
+        & reg.exe unload "HKLM\$hiveKey" 2>$null | Out-Null
+        [System.GC]::Collect()
+        $out = & reg.exe load "HKLM\$hiveKey" "$swHive" 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            try {
+                $srKey = "HKLM:\$hiveKey\Microsoft\Windows NT\CurrentVersion\SystemRestore"
+                if (Test-Path $srKey) {
+                    if ($Script:MWBA_DryRun) {
+                        Write-MWBA "DRYRUN: Reset SrDelayedError and RestoreStatusResult to 0 in SOFTWARE hive"
+                    } else {
+                        Set-ItemProperty -Path $srKey -Name "SrDelayedError" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
+                        Set-ItemProperty -Path $srKey -Name "RestoreStatusResult" -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
+                        Remove-ItemProperty -Path $srKey -Name "RestoreStatusDetails" -Force -ErrorAction SilentlyContinue
+                        Remove-ItemProperty -Path $srKey -Name "SrDelayedOperation" -Force -ErrorAction SilentlyContinue
+                        Remove-ItemProperty -Path $srKey -Name "SrDelayedArg0" -Force -ErrorAction SilentlyContinue
+                        Remove-ItemProperty -Path $srKey -Name "SrDelayedArg1" -Force -ErrorAction SilentlyContinue
+                        if (Test-Path "$srKey\ErrorReportFiles") {
+                            Remove-Item -Path "$srKey\ErrorReportFiles" -Recurse -Force -ErrorAction SilentlyContinue
+                        }
+                        Write-MWBA "Sanitized SystemRestore registry state in SOFTWARE hive."
+                    }
+                }
+            } finally {
+                [System.GC]::Collect()
+                Start-Sleep -Milliseconds 500
+                & reg.exe unload "HKLM\$hiveKey" 2>$null | Out-Null
+            }
+        }
+    }
+}
+
 function Cleanup-PendingUpdates {
     param([string]$WindowsPath = $Script:MWBA_OfflineWindowsDrive)
-    Write-MWBA "Cleanup-PendingUpdates: non-destructive rename of pending markers"
-    $pending = Join-Path $WindowsPath 'Windows\WinSxS\pending.xml'
-    if (Test-Path $pending) {
-        $target = "$pending.disabled-by-mwba"
-        if ($Script:MWBA_DryRun) { Write-MWBA "DRYRUN: Rename $pending -> $target" } else { Rename-Item -Path $pending -NewName (Split-Path $target -Leaf) -Force }
-        Write-MWBA "Renamed pending.xml to prevent incomplete update from blocking boot."
-    } else { Write-MWBA "No pending.xml found." }
+    Write-MWBA "Cleanup-PendingUpdates: non-destructive rename of pending servicing markers"
+    $winsxs = Join-Path $WindowsPath 'Windows\WinSxS'
+    foreach ($marker in @('pending.xml', 'cleanup.xml')) {
+        $pending = Join-Path $winsxs $marker
+        if (Test-Path $pending) {
+            $target = "$pending.disabled-by-mwba"
+            if ($Script:MWBA_DryRun) {
+                Write-MWBA "DRYRUN: Rename $pending -> $target"
+            } else {
+                Rename-Item -Path $pending -NewName (Split-Path $target -Leaf) -Force -ErrorAction SilentlyContinue
+            }
+            Write-MWBA "Renamed $marker to prevent incomplete update from blocking boot."
+        }
+    }
+
+    # Purge hiberfil.sys to prevent resuming crashed kernel state
+    $hiber = Join-Path $WindowsPath 'hiberfil.sys'
+    if (Test-Path $hiber) {
+        if ($Script:MWBA_DryRun) {
+            Write-MWBA "DRYRUN: Purge corrupt Fast Startup hibernation file $hiber"
+        } else {
+            & takeown.exe /f "$hiber" /a 2>$null | Out-Null
+            & icacls.exe "$hiber" /grant "Administrators:F" /q 2>$null | Out-Null
+            & attrib.exe -h -s -r "$hiber" 2>$null | Out-Null
+            Remove-Item -Path $hiber -Force -ErrorAction SilentlyContinue
+            & cmd.exe /c "del /f /q /a:h /a:s `"$hiber`"" 2>$null | Out-Null
+            Write-MWBA "Purged hiberfil.sys to enforce clean cold kernel initialization."
+        }
+    }
 }
 
 function Repair-WinRE {
@@ -2069,6 +2223,7 @@ function Start-MWBA {
         @{ Name='Restore-BCD'; Action={ Restore-BCD } },
         @{ Name='Restore-EFIBootFiles'; Action={ Restore-EFIBootFiles -OfflineWindowsDrive $Script:MWBA_OfflineWindowsDrive } },
         @{ Name='Check-DriveLetterSanity'; Action={ Check-DriveLetterSanity -OfflineWindowsDrive $Script:MWBA_OfflineWindowsDrive } },
+        @{ Name='Disarm-FailedSystemRestore'; Action={ Disarm-MWBA-FailedSystemRestore -OfflineWindowsDrive $Script:MWBA_OfflineWindowsDrive } },
         @{ Name='Triage-BootCrash'; Action={ Triage-MWBA-BootCrash -OfflineWindowsDrive $Script:MWBA_OfflineWindowsDrive } },
         @{ Name='Cleanup-PendingUpdates'; Action={ Cleanup-PendingUpdates -WindowsPath $Script:MWBA_OfflineWindowsDrive } },
         @{ Name='Repair-WinRE'; Action={ Repair-WinRE -OfflineWindowsDrive $Script:MWBA_OfflineWindowsDrive } },

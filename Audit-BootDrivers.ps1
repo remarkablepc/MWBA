@@ -23,7 +23,9 @@ param(
     [switch]$SxSTrace,
     [string]$BackupPath = $null,
     [string]$ManifestOut = $null,
-    [switch]$Unattended
+    [switch]$Unattended,
+    [switch]$QuarantineFilterDrivers,
+    [switch]$DisableAllFilterDrivers
 )
 
 $ErrorActionPreference = 'Stop'
@@ -317,6 +319,22 @@ function Export-ServiceRegKey {
 function Analyze-Drivers {
     param([string[]]$ControlSetPaths, [string]$WindowsPath)
     $findings = @()
+
+    $knownFilterSuites = [ordered]@{
+        'McAfee'      = @('mfehidk', 'mfeelamk', 'mfewfpk', 'mfeavfk', 'mfefirek', 'mfencrk', 'mfencbdc', 'mfeaack', 'mfeclnrk', 'mfeplk', 'hipshieldk', 'mfetdi2k')
+        'Kaspersky'   = @('klim6', 'klif', 'klflt', 'klwfp', 'kneps', 'klbackupdisk', 'klboot')
+        'Symantec'    = @('srtsp', 'srtsp64', 'ironx64', 'eectrl', 'erasme', 'sepdrv', 'symevnt', 'sysplant')
+        'Bitdefender' = @('trufos', 'bdfndisf', 'gzflt', 'bdsvm', 'avckf', 'ignis')
+        'Sophos'      = @('savi', 'sophosbootdriver', 'hmpalert', 'hitmanpro')
+        'SentinelOne' = @('sentinelmonitor', 'sentinelfilter', 'sentinel')
+        'Webroot'     = @('wrkrn', 'wruser')
+        'TrendMicro'  = @('tmprefilter', 'tmcomm', 'tmevtmgr')
+        'CrowdStrike' = @('csagent')
+        'NDIS_Packet' = @('pneteth', 'npcap')
+    }
+
+    $detectedSecurityVendors = [System.Collections.Generic.HashSet[string]]::new()
+
     foreach ($csp in $ControlSetPaths) {
         Write-Info "Analyzing service drivers under $csp"
         $servicesPath = "$csp\Services"
@@ -343,52 +361,145 @@ function Analyze-Drivers {
                     if ($sigInfo -and -not $sigInfo.Signed) { $suspicious += 'Unsigned driver binary' }
                 }
 
+                # Security filter driver detection
+                $isSecFilter = $false
+                $filterVendor = $null
+                $baseName = $k.PSChildName.ToLower()
+                $leafName = if ($resolved) { [System.IO.Path]::GetFileNameWithoutExtension($resolved).ToLower() } else { "" }
+
+                foreach ($kv in $knownFilterSuites.GetEnumerator()) {
+                    $vName = $kv.Key
+                    $patterns = $kv.Value
+                    if ($patterns -contains $baseName -or $patterns -contains $leafName) {
+                        $isSecFilter = $true
+                        $filterVendor = $vName
+                        [void]$detectedSecurityVendors.Add($vName)
+                        $suspicious += "Third-party security filter driver ($vName) at Boot-Start (Start=$start)"
+                        break
+                    }
+                }
+
                 $risk = if ($suspicious.Count -gt 0) { 'High' } else { 'Low' }
 
                 $entry = [ordered]@{
-                    ControlSet        = $csp
-                    Name              = $k.PSChildName
-                    Start             = $start
-                    ImagePath         = $img
-                    ResolvedPath      = $resolved
-                    FileExists        = $fileExists
-                    Signature         = $sigInfo
-                    Risk              = $risk
-                    SuspiciousReasons = $suspicious
-                    ActionTaken       = $null
+                    ControlSet            = $csp
+                    Name                  = $k.PSChildName
+                    Start                 = $start
+                    ImagePath             = $img
+                    ResolvedPath          = $resolved
+                    FileExists            = $fileExists
+                    Signature             = $sigInfo
+                    IsSecurityFilter      = $isSecFilter
+                    FilterVendor          = $filterVendor
+                    QuarantineRecommended = $false
+                    Risk                  = $risk
+                    SuspiciousReasons     = $suspicious
+                    ActionTaken           = $null
                 }
                 $findings += $entry
             }
         }
     }
+
+    # Evaluate multi-vendor coexistence conflicts (e.g. McAfee + Kaspersky simultaneously active)
+    if ($detectedSecurityVendors.Count -ge 2) {
+        $vendorList = ($detectedSecurityVendors -join ', ')
+        Write-Warn "CRITICAL CONFLICT: Multiple third-party security vendors coexist at boot ($vendorList)!"
+        Write-Warn "Coexisting security filter drivers cause stack/pool exhaustion and DRIVER_OVERRUN_STACK_BUFFER (0xF7)."
+        foreach ($f in $findings) {
+            if ($f.IsSecurityFilter) {
+                $f.SuspiciousReasons += "CRITICAL CONFLICT: Multiple security suites ($vendorList) active at boot. High risk for BugCheck 0xF7!"
+                $f.Risk = 'Critical'
+                $f.QuarantineRecommended = $true
+            }
+        }
+    } elseif ($DisableAllFilterDrivers) {
+        foreach ($f in $findings) {
+            if ($f.IsSecurityFilter) {
+                $f.QuarantineRecommended = $true
+            }
+        }
+    }
+
     return $findings
 }
 
 function Apply-DriverChanges {
-    param([object[]]$Findings, [switch]$WhatIf)
+    param(
+        [object[]]$Findings,
+        [switch]$WhatIf,
+        [switch]$QuarantineDrivers,
+        [string]$TargetWindowsPath,
+        [string]$QuarantineFolder
+    )
     $actions = @()
+    $quarantinedFiles = @()
+
     foreach ($f in $Findings) {
         if ($f.SuspiciousReasons.Count -gt 0) {
             $fullKey = "$($f.ControlSet)\Services\$($f.Name)"
-            $cmd = "reg.exe add `"$fullKey`" /v Start /t REG_DWORD /d 3 /f"
+            # Demote security filter drivers or recommended quarantines to Start=4 (Disabled)
+            # Demote other broken/suspicious drivers to Start=3 (Manual)
+            $targetStart = if ($f.IsSecurityFilter -or $f.QuarantineRecommended) { 4 } else { 3 }
+            $actionLabel = if ($targetStart -eq 4) { "DisableStart=4" } else { "DemoteStart=3" }
+            $cmd = "reg.exe add `"$fullKey`" /v Start /t REG_DWORD /d $targetStart /f"
+
             if ($WhatIf) {
-                Write-Info "DRYRUN: Would demote $($f.Name) to Start=3 (Manual)"
-                $actions += [ordered]@{ Name = $f.Name; Action = 'DemoteStart=3 (DRYRUN)'; Command = $cmd }
+                Write-Info "DRYRUN: Would set $($f.Name) to Start=$targetStart ($actionLabel)"
+                $actions += [ordered]@{ Name = $f.Name; Action = "$actionLabel (DRYRUN)"; Command = $cmd }
             } else {
-                Write-Info "Demoting service $($f.Name) to Start=3 (Manual) to prevent boot BSOD..."
-                $out = & reg.exe add "$fullKey" /v Start /t REG_DWORD /d 3 /f 2>&1
+                Write-Info "Configuring service $($f.Name) to Start=$targetStart ($actionLabel)..."
+                $out = & reg.exe add "$fullKey" /v Start /t REG_DWORD /d $targetStart /f 2>&1
                 if ($LASTEXITCODE -eq 0) {
-                    Write-OK "Demoted $($f.Name) to Start=3 (Manual)"
-                    $actions += [ordered]@{ Name = $f.Name; Action = 'SetStart=3'; Result = 'OK' }
-                    $f.ActionTaken = 'SetStart=3'
+                    Write-OK "Configured $($f.Name) to Start=$targetStart ($actionLabel)"
+                    $actions += [ordered]@{ Name = $f.Name; Action = $actionLabel; Result = 'OK' }
+                    $f.ActionTaken = $actionLabel
                 } else {
-                    Write-Warn "Failed to demote $($f.Name): $($out -join ' ')"
-                    $actions += [ordered]@{ Name = $f.Name; Action = 'SetStart=3'; Result = "ERROR: $out" }
+                    Write-Warn "Failed to update $($f.Name): $($out -join ' ')"
+                    $actions += [ordered]@{ Name = $f.Name; Action = $actionLabel; Result = "ERROR: $out" }
                     $f.ActionTaken = "ERROR: $out"
+                }
+
+                # Physical binary quarantine if requested or critical filter conflict
+                if (($QuarantineDrivers -or $f.QuarantineRecommended) -and $f.FileExists -and $f.ResolvedPath) {
+                    $origPath = $f.ResolvedPath
+                    $quarPath = "$origPath.quarantine"
+                    try {
+                        & takeown.exe /f "$origPath" /a 2>$null | Out-Null
+                        & icacls.exe "$origPath" /grant "Administrators:F" /q 2>$null | Out-Null
+                        if (-not (Test-Path $quarPath)) {
+                            Move-Item -Path $origPath -Destination $quarPath -Force -ErrorAction Stop
+                            Write-OK "Quarantined binary: $origPath -> $quarPath"
+                            $actions += [ordered]@{ Name = $f.Name; Action = 'BinaryQuarantine'; Result = "Moved to $quarPath" }
+                            $quarantinedFiles += [ordered]@{ Original = $origPath; Quarantined = $quarPath; Service = $f.Name }
+                        }
+                    } catch {
+                        Write-Warn "Failed to quarantine binary $origPath : $_"
+                    }
                 }
             }
         }
     }
+
+    # Generate restoration script for quarantined drivers
+    if ($quarantinedFiles.Count -gt 0) {
+        $restoreBatLines = @("@echo off", "echo Restoring quarantined driver binaries...", "")
+        foreach ($q in $quarantinedFiles) {
+            $origLeaf = Split-Path $q.Original -Leaf
+            $restoreBatLines += "if exist `"$($q.Quarantined)`" ren `"$($q.Quarantined)`" `"$origLeaf`""
+        }
+        $restoreBatLines += @("", "echo Restoration complete.", "pause")
+        if ($QuarantineFolder) {
+            $batPath = Join-Path $QuarantineFolder "restore_quarantined_drivers.bat"
+            Set-Content -Path $batPath -Value $restoreBatLines -Encoding ASCII
+            Write-OK "Driver quarantine rollback script created: $batPath"
+        }
+        if ($TargetWindowsPath) {
+            $localBat = Join-Path $TargetWindowsPath "System32\drivers\restore_quarantined_drivers.bat"
+            try { Set-Content -Path $localBat -Value $restoreBatLines -Encoding ASCII } catch {}
+        }
+    }
+
     return $actions
 }
 
@@ -508,7 +619,7 @@ try {
                     }
                 }
             }
-            $actions = Apply-DriverChanges -Findings $findings -WhatIf:$false
+            $actions = Apply-DriverChanges -Findings $findings -WhatIf:$false -QuarantineDrivers:$QuarantineFilterDrivers -TargetWindowsPath $targetFull -QuarantineFolder $quarantine
             $manifest.ActionsTaken = $actions
         } else {
             Write-Info "Run mode: DryRun / Preview. No changes written to offline registry."
