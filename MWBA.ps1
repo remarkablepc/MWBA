@@ -1,4 +1,4 @@
-<#
+﻿<#
 MWBA.ps1 - Make Windows Boot Again (technician-grade, offline/WinRE-safe helper)
 - Two-stage workflow: Stage1 (safe, reversible) and Stage2 (advanced, gated)
 - Non-destructive by default. Stage2 actions require explicit confirmations.
@@ -1839,6 +1839,72 @@ function Cleanup-PendingUpdates {
     }
 }
 
+function Repair-MWBA-BootError01 {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory=$false)][string]$OfflineWindowsDrive = $Script:MWBA_OfflineWindowsDrive
+    )
+    Write-MWBA "Repair-MWBA-BootError01: evaluating boot error 0xc0000001 / bare-metal clone trauma..."
+
+    $cleanDrive = if ($OfflineWindowsDrive) { $OfflineWindowsDrive.TrimEnd(':\') + ":" } else { $Script:MWBA_OfflineWindowsDrive }
+    if (-not $cleanDrive) { $cleanDrive = "C:" }
+
+    # Prefer bundled Fix-BootError01.ps1 if present
+    $standalone = Join-Path $PSScriptRoot "Fix-BootError01.ps1"
+    if (Test-Path $standalone) {
+        Write-MWBA "Invoking bundled Fix-BootError01.ps1 on $cleanDrive..."
+        try {
+            & $standalone -TargetWindows "$cleanDrive\Windows" -Force
+            return
+        } catch {
+            Write-MWBA "Fix-BootError01.ps1 invocation error: $($_.Exception.Message). Falling back to internal engine." 'WARN'
+        }
+    }
+
+    # Internal 0xc0000001 recovery engine
+    # 1. Purge Fast-Startup dirty wake lock
+    $hiber = Join-Path $cleanDrive "hiberfil.sys"
+    if (Test-Path $hiber) {
+        if ($Script:MWBA_DryRun) {
+            Write-MWBA "DRYRUN: Purge dirty hiberfil.sys: $hiber"
+        } else {
+            & attrib.exe -h -s -r "$hiber" 2>$null | Out-Null
+            Remove-Item -Path $hiber -Force -ErrorAction SilentlyContinue
+            & cmd.exe /c "del /f /q /a:h /a:s `"$hiber`"" 2>$null | Out-Null
+            Write-MWBA "Purged dirty Fast-Startup wake lock ($hiber)"
+        }
+    }
+
+    # 2. Rebuild UEFI BCD & universal fallback
+    $esp = Find-MWBA-TargetDiskESP -OfflineWindowsDrive $cleanDrive
+    $espDrive = if ($esp -and $esp.DriveLetter) { "$($esp.DriveLetter):" } else { "S:" }
+    if (-not (Test-Path "$espDrive\")) {
+        & mountvol.exe "$espDrive" /s 2>$null | Out-Null
+    }
+    if (Test-Path "$espDrive\") {
+        if ($Script:MWBA_DryRun) {
+            Write-MWBA "DRYRUN: Reconstruct pristine UEFI bootloader on $espDrive via bcdboot"
+        } else {
+            & bcdboot.exe "$cleanDrive\Windows" /s "$espDrive" /f UEFI /p /v 2>$null | Out-Null
+            $bootmgfw = Join-Path $espDrive "EFI\Microsoft\Boot\bootmgfw.efi"
+            $bootx64Dir = Join-Path $espDrive "EFI\Boot"
+            $bootx64 = Join-Path $bootx64Dir "bootx64.efi"
+            if (Test-Path $bootmgfw) {
+                if (-not (Test-Path $bootx64Dir)) { New-Item -ItemType Directory -Path $bootx64Dir -Force | Out-Null }
+                Copy-Item -LiteralPath $bootmgfw -Destination $bootx64 -Force -ErrorAction SilentlyContinue
+            }
+            $bcdStore = Join-Path $espDrive "EFI\Microsoft\Boot\BCD"
+            if (Test-Path $bcdStore) {
+                & bcdedit.exe /store "$bcdStore" /deletevalue "{default}" resumeobject 2>$null | Out-Null
+                & bcdedit.exe /store "$bcdStore" /deletevalue "{default}" safeboot 2>$null | Out-Null
+                & bcdedit.exe /store "$bcdStore" /set "{default}" bootmenupolicy Legacy 2>$null | Out-Null
+                & bcdedit.exe /store "$bcdStore" /set "{default}" bootstatuspolicy displayallfailures 2>$null | Out-Null
+            }
+            Write-MWBA "Reconstructed UEFI BCD store and synchronized universal fallback on $espDrive."
+        }
+    }
+}
+
 function Repair-WinRE {
     param([string]$OfflineWindowsDrive = $Script:MWBA_OfflineWindowsDrive)
     $offlineWindowsPath = Get-MWBA-OfflineWindowsPath -OfflineWindowsDrive $OfflineWindowsDrive
@@ -2225,6 +2291,7 @@ function Start-MWBA {
         @{ Name='Check-DriveLetterSanity'; Action={ Check-DriveLetterSanity -OfflineWindowsDrive $Script:MWBA_OfflineWindowsDrive } },
         @{ Name='Disarm-FailedSystemRestore'; Action={ Disarm-MWBA-FailedSystemRestore -OfflineWindowsDrive $Script:MWBA_OfflineWindowsDrive } },
         @{ Name='Triage-BootCrash'; Action={ Triage-MWBA-BootCrash -OfflineWindowsDrive $Script:MWBA_OfflineWindowsDrive } },
+        @{ Name='Fix-BootError01'; Action={ Repair-MWBA-BootError01 -OfflineWindowsDrive $Script:MWBA_OfflineWindowsDrive } },
         @{ Name='Cleanup-PendingUpdates'; Action={ Cleanup-PendingUpdates -WindowsPath $Script:MWBA_OfflineWindowsDrive } },
         @{ Name='Repair-WinRE'; Action={ Repair-WinRE -OfflineWindowsDrive $Script:MWBA_OfflineWindowsDrive } },
         @{ Name='Enable-BootLogging'; Action={ Toggle-BootLogging -Action Enable -OfflineWindowsDrive $Script:MWBA_OfflineWindowsDrive } }

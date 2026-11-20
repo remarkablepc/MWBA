@@ -273,6 +273,31 @@ try {
             }
         }
         Write-HB "DONOR_ALIGN" "OK" "Aligned $alignedCount storage/boot drivers to match Donor reference." "Green"
+    } else {
+        # Standalone Storage Stack Baseline:
+        # If no donor is provided, ensure critical storage controller drivers (AHCI, NVMe, Intel RST)
+        # are configured as BOOT_START (Start=0). This prevents Stop 0x7B (INACCESSIBLE_BOOT_DEVICE)
+        # after disk cloning (e.g. HDD to SSD migration) or controller mode switching.
+        Write-HB "STORAGE_BASELINE" "WORK" "Enforcing Boot-Start on critical storage controllers (no donor specified)..." "Yellow"
+        $standaloneBootDrivers = @("stornvme", "storahci", "iaStorA", "iaStorAVC", "iaStorV", "intelpep")
+        $enforcedCount = 0
+        foreach ($svc in $standaloneBootDrivers) {
+            $targetKey = "HKLM\MWBA_TargetSYS\ControlSet$csTarget\Services\$svc"
+            $targetStartQ = (& reg.exe query "$targetKey" /v "Start" 2>$null) -join " "
+            if ($targetStartQ -match "0x0*([0-9a-fA-F]+)") {
+                $curVal = [convert]::ToInt32($Matches[1], 16)
+                if ($curVal -ne 0) {
+                    Write-HB "BOOT_STORAGE" "WARN" "Enforcing $svc : Current (Start=$curVal) -> BOOT_START (Start=0)" "Yellow"
+                    & reg.exe add "$targetKey" /v "Start" /t REG_DWORD /d 0 /f | Out-Null
+                    $enforcedCount++
+                }
+            }
+        }
+        if ($enforcedCount -gt 0) {
+            Write-HB "STORAGE_BASELINE" "OK" "Enforced BOOT_START (Start=0) on $enforcedCount storage controller(s)." "Green"
+        } else {
+            Write-HB "STORAGE_BASELINE" "OK" "All core storage controller drivers are already configured as BOOT_START." "Green"
+        }
     }
 
     # -------------------------------------------------------------------------

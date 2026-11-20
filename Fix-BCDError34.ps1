@@ -174,9 +174,9 @@ if (Test-Path $bcdPath) {
     Write-HB "C.1" "INFO" "No previous BCD store detected at $bcdPath. Preparing fresh installation." "Cyan"
 }
 
-# Invoke BCDBoot engine
-Write-HB "C.3" "WORK" "Executing bcdboot to rebuild UEFI BCD store and boot files..." "Yellow"
-$bcdbootArgs = @("""$TargetWindows""", "/s", "${espLetter}:", "/f", "UEFI")
+# Invoke BCDBoot engine (using /f ALL for resilient UEFI and BIOS boot coverage)
+Write-HB "C.3" "WORK" "Executing bcdboot to rebuild BCD store and boot files..." "Yellow"
+$bcdbootArgs = @("""$TargetWindows""", "/s", "${espLetter}:", "/f", "ALL")
 if ($Force) { $bcdbootArgs += "/v" }
 $bcdOut = & bcdboot.exe $bcdbootArgs 2>&1
 $bcdOutStr = $bcdOut -join ' '
