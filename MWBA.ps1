@@ -20,6 +20,7 @@ $Script:MWBA_DryRun = $false
 $Script:MWBA_LogFile = Join-Path -Path $PSScriptRoot -ChildPath (("MWBA_{0}.log" -f ((Get-Date).ToString('yyyyMMdd-HHmmss'))))
 $Script:MWBA_OfflineWindowsDrive = $null
 $Script:MWBA_OfflineWindowsPath = $null
+$Script:MWBA_LoadedIrstInfs = @()
 
 function Show-MWBA-Header {
     Write-Host ''
@@ -133,63 +134,280 @@ function Write-MWBA-Status {
     Write-MWBA "$Action -> $Result ($Note)"
 }
 
-function Resolve-MWBA-OfflineWindowsDrive {
-    param([string]$OfflineWindowsDrive)
+function Disable-MWBA-ConsoleQuickEdit {
+    try {
+        if (-not ([System.Management.Automation.PSTypeName]'MWBAConsoleMode').Type) {
+            $cs = @'
+using System;
+using System.Runtime.InteropServices;
 
-    $candidates = [System.Collections.Generic.List[string]]::new()
-    if ($OfflineWindowsDrive) {
-        $candidates.Add($OfflineWindowsDrive)
-    } else {
-        $drives = Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue |
-            Sort-Object @{ Expression = { if ($_.Name -eq 'X') { 1 } else { 0 } } }, Name
-        foreach ($drive in $drives) {
-            $candidates.Add("$($drive.Name):")
-            $candidates.Add("$($drive.Name):\Windows")
+public class MWBAConsoleMode {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+}
+'@
+            Add-Type -TypeDefinition $cs -Language CSharp -ErrorAction SilentlyContinue
+        }
+        if (([System.Management.Automation.PSTypeName]'MWBAConsoleMode').Type) {
+            $hIn = [MWBAConsoleMode]::GetStdHandle(-10)
+            [uint32]$mode = 0
+            if ([MWBAConsoleMode]::GetConsoleMode($hIn, [ref]$mode)) {
+                $newMode = ($mode -band (-bnot 0x0040)) -bor 0x0080
+                [MWBAConsoleMode]::SetConsoleMode($hIn, $newMode) | Out-Null
+            }
+        }
+    } catch { }
+}
+
+function Find-MWBA-LocalIrstInfs {
+    $roots = [System.Collections.Generic.List[string]]::new()
+    $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } elseif ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else { (Get-Location).Path }
+    if ($scriptDir) {
+        $roots.Add($scriptDir)
+        $parent = Split-Path -Parent $scriptDir -ErrorAction SilentlyContinue
+        if ($parent) {
+            $roots.Add($parent)
+            $roots.Add((Join-Path $parent 'WINTools'))
+        }
+    }
+    foreach ($d in (Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
+        if ($d.Name -and $d.Name -ne 'X') {
+            $roots.Add("$($d.Name):\")
+            $roots.Add("$($d.Name):\WINTools")
         }
     }
 
-    foreach ($candidate in $candidates) {
-        if (-not $candidate) {
-            continue
-        }
-
-        $trimmed = $candidate.Trim().Trim('"')
-        if (-not $trimmed) {
-            continue
-        }
-
-        if ($trimmed -match '^[A-Za-z]:\\?$') {
-            $resolvedDrive = $trimmed.TrimEnd('\')
-        } elseif ($trimmed -match '^[A-Za-z]:\\Windows\\?$') {
-            $resolvedDrive = (Split-Path -Path $trimmed -Qualifier).TrimEnd('\')
-        } elseif ((Split-Path -Path $trimmed -Leaf) -ieq 'Windows') {
-            $resolvedDrive = (Split-Path -Path $trimmed -Qualifier).TrimEnd('\')
-        } else {
-            try {
-                $resolvedDrive = (Split-Path -Path ([IO.Path]::GetFullPath($trimmed)) -Qualifier).TrimEnd('\')
-            } catch {
-                continue
+    $relDirs = @('drivers\irst', 'Drivers\Intel_IRST', 'drivers\VMD', 'IRST')
+    $found = [System.Collections.Generic.List[string]]::new()
+    foreach ($root in ($roots | Select-Object -Unique)) {
+        if (-not $root -or -not (Test-Path $root -ErrorAction SilentlyContinue)) { continue }
+        foreach ($rel in $relDirs) {
+            $candidateDir = Join-Path $root $rel
+            if (Test-Path $candidateDir -PathType Container -ErrorAction SilentlyContinue) {
+                $infs = Get-ChildItem -Path $candidateDir -Recurse -File -Include 'iaStorVD.inf','iaStorAC.inf' -ErrorAction SilentlyContinue
+                foreach ($inf in $infs) {
+                    if (-not $found.Contains($inf.FullName)) { $found.Add($inf.FullName) }
+                }
             }
         }
+    }
+    return $found.ToArray()
+}
 
-        $systemHive = Join-Path $resolvedDrive 'Windows\System32\config\SYSTEM'
-        $windowsDir = Join-Path $resolvedDrive 'Windows'
-        $windowsSystem32 = Join-Path $resolvedDrive 'Windows\System32'
+function Invoke-MWBA-DiskOnlineAndMount {
+    try {
+        if (-not (Get-Command Get-Disk -ErrorAction SilentlyContinue)) {
+            Import-Module Storage -ErrorAction SilentlyContinue
+        }
+        if (Get-Command Get-Disk -ErrorAction SilentlyContinue) {
+            foreach ($disk in (Get-Disk -ErrorAction SilentlyContinue | Where-Object { $_.IsOffline })) {
+                try {
+                    Set-Disk -Number $disk.Number -IsOffline $false -ErrorAction SilentlyContinue
+                    Write-MWBA "Brought offline disk $($disk.Number) online."
+                } catch { }
+            }
+            if (Get-Command Get-Partition -ErrorAction SilentlyContinue) {
+                $unlettered = Get-Partition -ErrorAction SilentlyContinue | Where-Object {
+                    -not $_.DriveLetter -and $_.Size -gt 20GB -and ($_.Type -eq 'Basic' -or $_.GptType -eq '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}')
+                }
+                foreach ($p in $unlettered) {
+                    try {
+                        Add-PartitionAccessPath -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -AssignDriveLetter -ErrorAction SilentlyContinue
+                        Write-MWBA "Assigned drive letter to Disk $($p.DiskNumber) Partition $($p.PartitionNumber)."
+                    } catch { }
+                }
+            }
+        }
+    } catch { }
 
-        $looksLikeWindows = $false
+    if (Get-Command diskpart.exe -ErrorAction SilentlyContinue) {
         try {
-            $looksLikeWindows = Test-Path $systemHive -PathType Leaf -ErrorAction Stop
-        } catch {
+            $dpScript = "automount enable`r`nrescan`r`n"
+            $dpScript | & diskpart.exe 2>&1 | Out-Null
+        } catch { }
+    }
+}
+
+function Invoke-MWBA-IrstAndMountRecovery {
+    Write-Host "`n[!] No offline Windows installation detected yet. Attempting disk online & Intel VMD/IRST recovery..." -ForegroundColor Yellow
+    Write-MWBA "Running disk online/mount + Intel VMD/IRST recovery..."
+
+    Invoke-MWBA-DiskOnlineAndMount
+
+    # Check if bringing disk online / assigning letter already exposed Windows
+    foreach ($d in (Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'X' })) {
+        if (Test-Path "$($d.Name):\Windows\System32\config\SYSTEM" -PathType Leaf -ErrorAction SilentlyContinue) {
+            Write-MWBA "Offline Windows drive became visible after disk online/mount: $($d.Name):"
+            return @()
+        }
+    }
+
+    $infs = @(Find-MWBA-LocalIrstInfs)
+    if ($infs.Count -eq 0) {
+        Write-Host "  [i] No local Intel IRST/VMD INF files found on USB/bench paths." -ForegroundColor DarkYellow
+        $customDir = Read-Host "  Enter folder path with extracted IRST .inf files (or press ENTER to check online download)"
+        if ($customDir) {
+            $customDir = $customDir.Trim().Trim('"')
+            if (Test-Path $customDir -PathType Container -ErrorAction SilentlyContinue) {
+                $infs = @(Get-ChildItem -Path $customDir -Recurse -File -Filter '*.inf' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+            }
+        }
+    }
+
+    if ($infs.Count -eq 0) {
+        $dlChoice = Read-Host "  Download Intel IRST pack from WINTools GitHub On Demand? [Y/N]"
+        if ($dlChoice -match '^[Yy]') {
             try {
-                $looksLikeWindows = (Test-Path $windowsDir -PathType Container -ErrorAction Stop) -and (Test-Path $windowsSystem32 -PathType Container -ErrorAction Stop)
+                $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } elseif ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else { $env:TEMP }
+                $dlRoot = Join-Path $scriptDir 'cache\irst'
+                if (-not (Test-Path $dlRoot)) { New-Item -ItemType Directory -Path $dlRoot -Force | Out-Null }
+                $zipFile = Join-Path $dlRoot 'wintools.zip'
+                $zipUrl = 'https://github.com/remarkablepc/WINTools/archive/refs/heads/main.zip'
+                [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+                (New-Object System.Net.WebClient).DownloadFile($zipUrl, $zipFile)
+                if (Test-Path $zipFile) {
+                    $extDir = Join-Path $dlRoot 'extracted'
+                    if (Test-Path $extDir) { Remove-Item $extDir -Recurse -Force -ErrorAction SilentlyContinue }
+                    Expand-Archive -Path $zipFile -DestinationPath $extDir -Force
+                    $irstDir = Join-Path $extDir 'WINTools-main\drivers\irst'
+                    if (Test-Path $irstDir) {
+                        $infs = @(Get-ChildItem -Path $irstDir -Recurse -File -Include 'iaStorVD.inf','iaStorAC.inf' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+                    }
+                    Remove-Item $zipFile -Force -ErrorAction SilentlyContinue
+                }
             } catch {
-                $looksLikeWindows = $false
+                Write-MWBA "On-demand IRST download failed: $($_.Exception.Message)" 'WARN'
+            }
+        }
+    }
+
+    $loaded = [System.Collections.Generic.List[string]]::new()
+    if ($infs.Count -gt 0 -and (Get-Command drvload.exe -ErrorAction SilentlyContinue)) {
+        foreach ($inf in $infs) {
+            Write-Host "  [*] Loading driver: $inf" -ForegroundColor Cyan
+            try {
+                & drvload.exe $inf 2>&1 | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    $loaded.Add($inf)
+                    Write-MWBA "drvload succeeded: $inf"
+                }
+            } catch {
+                Write-MWBA "drvload failed for $inf : $($_.Exception.Message)" 'WARN'
+            }
+        }
+        Invoke-MWBA-DiskOnlineAndMount
+    } elseif ($infs.Count -gt 0) {
+        Write-MWBA "drvload.exe not available in this environment (expected in WinPE/WinRE)." 'WARN'
+    }
+
+    return $loaded.ToArray()
+}
+
+function Invoke-MWBA-OptionalOfflineIrstDismInject {
+    param([string]$OfflineWindowsDrive = $Script:MWBA_OfflineWindowsDrive)
+
+    if (-not $Script:MWBA_LoadedIrstInfs -or $Script:MWBA_LoadedIrstInfs.Count -eq 0) { return }
+    if ($Script:MWBA_DryRun) {
+        Write-MWBA "DRYRUN: Would offer offline DISM Add-Driver for $($Script:MWBA_LoadedIrstInfs.Count) loaded IRST INF(s)."
+        return
+    }
+    if (-not (Get-Command dism.exe -ErrorAction SilentlyContinue)) { return }
+
+    Write-Host "`n[!] Intel VMD/IRST driver was required to mount $OfflineWindowsDrive in WinPE." -ForegroundColor Yellow
+    $inject = Read-Host "    Inject loaded IRST driver(s) into offline Windows image via DISM (prevents 0x7B BSOD)? [Y/n]"
+    if ($inject -match '^[Nn]') { return }
+
+    $imgRoot = "$($OfflineWindowsDrive.TrimEnd('\'))\"
+    foreach ($inf in $Script:MWBA_LoadedIrstInfs) {
+        Write-Host "  [*] DISM Add-Driver: $inf -> $imgRoot" -ForegroundColor Cyan
+        try {
+            & dism.exe /Image:$imgRoot /Add-Driver /Driver:$inf /ForceUnsigned 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                Write-MWBA "DISM injected offline IRST driver: $inf"
+            } else {
+                Write-MWBA "DISM Add-Driver returned exit code $LASTEXITCODE for $inf" 'WARN'
+            }
+        } catch {
+            Write-MWBA "DISM Add-Driver failed for $inf : $($_.Exception.Message)" 'WARN'
+        }
+    }
+}
+
+function Resolve-MWBA-OfflineWindowsDrive {
+    param(
+        [string]$OfflineWindowsDrive,
+        [switch]$SkipIrstRecovery
+    )
+
+    $findDrive = {
+        param([string]$ExplicitDrive)
+        $candidates = [System.Collections.Generic.List[string]]::new()
+        if ($ExplicitDrive) {
+            $candidates.Add($ExplicitDrive)
+        } else {
+            $drives = Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue |
+                Sort-Object @{ Expression = { if ($_.Name -eq 'X') { 1 } else { 0 } } }, Name
+            foreach ($drive in $drives) {
+                $candidates.Add("$($drive.Name):")
+                $candidates.Add("$($drive.Name):\Windows")
             }
         }
 
-        if ($looksLikeWindows) {
-            return $resolvedDrive
+        foreach ($candidate in $candidates) {
+            if (-not $candidate) { continue }
+            $trimmed = $candidate.Trim().Trim('"')
+            if (-not $trimmed) { continue }
+
+            if ($trimmed -match '^[A-Za-z]:\\?$') {
+                $resolvedDrive = $trimmed.TrimEnd('\')
+            } elseif ($trimmed -match '^[A-Za-z]:\\Windows\\?$') {
+                $resolvedDrive = (Split-Path -Path $trimmed -Qualifier).TrimEnd('\')
+            } elseif ((Split-Path -Path $trimmed -Leaf) -ieq 'Windows') {
+                $resolvedDrive = (Split-Path -Path $trimmed -Qualifier).TrimEnd('\')
+            } else {
+                try {
+                    $resolvedDrive = (Split-Path -Path ([IO.Path]::GetFullPath($trimmed)) -Qualifier).TrimEnd('\')
+                } catch {
+                    continue
+                }
+            }
+
+            $systemHive = Join-Path $resolvedDrive 'Windows\System32\config\SYSTEM'
+            $windowsDir = Join-Path $resolvedDrive 'Windows'
+            $windowsSystem32 = Join-Path $resolvedDrive 'Windows\System32'
+
+            $looksLikeWindows = $false
+            try {
+                $looksLikeWindows = Test-Path $systemHive -PathType Leaf -ErrorAction Stop
+            } catch {
+                try {
+                    $looksLikeWindows = (Test-Path $windowsDir -PathType Container -ErrorAction Stop) -and (Test-Path $windowsSystem32 -PathType Container -ErrorAction Stop)
+                } catch {
+                    $looksLikeWindows = $false
+                }
+            }
+
+            if ($looksLikeWindows) { return $resolvedDrive }
         }
+        return $null
+    }
+
+    $found = & $findDrive $OfflineWindowsDrive
+    if ($found) { return $found }
+
+    if (-not $SkipIrstRecovery) {
+        $loadedInfs = @(Invoke-MWBA-IrstAndMountRecovery)
+        if ($loadedInfs.Count -gt 0) {
+            $Script:MWBA_LoadedIrstInfs = $loadedInfs
+        }
+        $found = & $findDrive $OfflineWindowsDrive
+        if ($found) { return $found }
     }
 
     throw 'Unable to locate an offline Windows installation. Pass -OfflineWindowsDrive with a Windows drive root or Windows folder path.'
@@ -2270,14 +2488,18 @@ function Start-MWBA {
     )
     $Script:MWBA_DryRun = $DryRun.IsPresent
     if ($LogPath) { $Script:MWBA_LogFile = $LogPath }
+
+    Show-MWBA-Header
+    Disable-MWBA-ConsoleQuickEdit
+
     $Script:MWBA_OfflineWindowsDrive = Resolve-MWBA-OfflineWindowsDrive -OfflineWindowsDrive $OfflineWindowsDrive
     $Script:MWBA_OfflineWindowsPath = Get-MWBA-OfflineWindowsPath -OfflineWindowsDrive $Script:MWBA_OfflineWindowsDrive
 
-    Show-MWBA-Header
     Write-MWBA "Resolved offline Windows target: $Script:MWBA_OfflineWindowsPath"
     Write-MWBA "Start-MWBA invoked. DryRun=$Script:MWBA_DryRun"
 
     PreflightChecks
+    Invoke-MWBA-OptionalOfflineIrstDismInject -OfflineWindowsDrive $Script:MWBA_OfflineWindowsDrive
 
     Write-MWBA 'Stage 1: Non-destructive repairs will run now.'
     $actions = @(

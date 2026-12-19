@@ -147,6 +147,15 @@ for %%s in (
     if not defined MWBA_PS1 if exist "%%~fs" set "MWBA_PS1=%%~fs"
 )
 
+:: Disable Console QuickEdit mode when PowerShell is available to prevent click-freeze
+set "QE_PWSH=%TARGET_PWSH%"
+if not defined QE_PWSH (
+    where powershell.exe >nul 2>&1 && set "QE_PWSH=powershell.exe"
+)
+if defined QE_PWSH (
+    "!QE_PWSH!" -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "try { Add-Type -MemberDefinition '[DllImport(\"kernel32.dll\")]public static extern IntPtr GetStdHandle(int n);[DllImport(\"kernel32.dll\")]public static extern bool GetConsoleMode(IntPtr h,out int m);[DllImport(\"kernel32.dll\")]public static extern bool SetConsoleMode(IntPtr h,int m);' -Name C -Namespace W -ErrorAction SilentlyContinue; $h=[W.C]::GetStdHandle(-10); $m=0; if([W.C]::GetConsoleMode($h,[ref]$m)){ [W.C]::SetConsoleMode($h, ($m -band (-bnot 0x40)) -bor 0x80) | Out-Null } } catch {}" >nul 2>&1
+)
+
 if defined TARGET_PWSH if defined MWBA_PS1 (
     echo [i] Launching MWBA via: !TARGET_PWSH!
     echo [i] Script: !MWBA_PS1!
@@ -169,35 +178,79 @@ echo  [!] Notice: PowerShell runtime not available in this environment.
 echo      Executing emergency boot trauma repairs using native Windows utilities.
 echo.
 
-:: Detect Offline Windows Drive
-set "WINDRV="
-for %%d in (C D E F G H I K L M N O P Q R S T U V W Y Z) do (
-    if not defined WINDRV (
-        if exist "%%d:\Windows\System32\ntoskrnl.exe" (
-            if not "%%d:"=="X:" set "WINDRV=%%d:"
+call :DETECT_WINDRV
+if not defined WINDRV if not defined IRST_PROMPTED (
+    set "IRST_PROMPTED=1"
+    echo  [!] NO OFFLINE WINDOWS DRIVE DETECTED!
+    echo      Your NVMe/SATA drive may be hidden behind Intel VMD/IRST or offline.
+    echo.
+    where choice.exe >nul 2>&1
+    if not errorlevel 1 (
+        choice /c YN /n /m "  Load Intel VMD/IRST storage driver & rescan disks now? [Y/N]: "
+        if errorlevel 2 (
+            rem User declined
+        ) else if errorlevel 1 (
+            goto :CMD_LOAD_IRST
         )
+    ) else (
+        set "IRST_NOW="
+        set /p "IRST_NOW=  Load Intel VMD/IRST storage driver & rescan disks now? [Y/N]: "
+        if /i "!IRST_NOW!"=="Y" goto :CMD_LOAD_IRST
     )
+    cls
+    echo ===============================================================================
+    echo            MWBA EMERGENCY NATIVE CMD BOOT RECOVERY CONSOLE
+    echo ===============================================================================
+    echo  [!] Notice: PowerShell runtime not available in this environment.
+    echo      Executing emergency boot trauma repairs using native Windows utilities.
+    echo.
 )
-if not defined WINDRV set "WINDRV=C:"
-echo  Target Windows Installation: %WINDRV%\Windows
+
+if defined WINDRV (
+    echo  Target Windows Installation: !WINDRV!\Windows
+) else (
+    echo  [!] Target Windows Installation: NOT DETECTED ^(NVMe hidden or disk offline^)
+    echo      Press [I] to load Intel VMD/IRST storage drivers and rescan/mount disks.
+)
 echo ===============================================================================
 echo.
 echo  Emergency Actions:
-echo    [1] Arm Safe Mode Minimal ^& Legacy F8 Menu (Bypasses crashing filter drivers)
-echo    [2] Disarm Failed System Restore Queues (DelayedOperations, RCS, AppX)
-echo    [3] Defuse Pending Servicing Transactions (WinSxS pending.xml ^& cleanup.xml)
-echo    [4] Purge Fast Startup Memory (hiberfil.sys cold kernel reboot)
-echo    [5] Disable Crashing Security Filter Drivers (McAfee, Kaspersky Start=4)
-echo    [6] Surgical Boot Fix ^& 0xc0000001 Cloned System Resolver (UEFI BCD, bootx64, Storage Drivers)
-echo    [7] Run Complete Emergency Triage (Options 1, 2, 3, 4, 5, 6 Combined)
+echo    [1] Arm Safe Mode Minimal ^& Legacy F8 Menu ^(Bypasses crashing filter drivers^)
+echo    [2] Disarm Failed System Restore Queues ^(DelayedOperations, RCS, AppX^)
+echo    [3] Defuse Pending Servicing Transactions ^(WinSxS pending.xml ^& cleanup.xml^)
+echo    [4] Purge Fast Startup Memory ^(hiberfil.sys cold kernel reboot^)
+echo    [5] Disable Crashing Security Filter Drivers ^(McAfee, Kaspersky Start=4^)
+echo    [6] Surgical Boot Fix ^& 0xc0000001 Cloned System Resolver ^(UEFI BCD, bootx64, Storage Drivers^)
+echo    [7] Run Complete Emergency Triage ^(Options 1, 2, 3, 4, 5, 6 Combined^)
 echo    [8] Open Interactive Command Shell
-echo    [9] Reboot Machine (wpeutil reboot)
+echo    [9] Reboot Machine ^(wpeutil reboot^)
+echo    [I] Load Intel IRST/VMD Storage Driver ^& Rescan/Mount Disks
 echo    [0] Exit
 echo.
 
-set /p "EMERG_ACT=Select emergency option [0-9, default: 6]: "
-if "!EMERG_ACT!"=="" set "EMERG_ACT=6"
+where choice.exe >nul 2>&1
+if not errorlevel 1 (
+    choice /c 0123456789I /n /m "Select emergency option [0-9, I]: "
+    if errorlevel 11 goto :CMD_LOAD_IRST
+    if errorlevel 10 goto :CMD_REBOOT
+    if errorlevel 9 ( cmd.exe & goto :CMD_EMERGENCY_MENU )
+    if errorlevel 8 goto :CMD_RUN_ALL
+    if errorlevel 7 goto :CMD_BOOT_01
+    if errorlevel 6 goto :CMD_DISABLE_FILTERS
+    if errorlevel 5 goto :CMD_PURGE_HIBER
+    if errorlevel 4 goto :CMD_DEFUSE_SERVICING
+    if errorlevel 3 goto :CMD_DISARM_RESTORE
+    if errorlevel 2 goto :CMD_ARM_SAFEMODE
+    if errorlevel 1 goto :FINISHED
+    goto :CMD_EMERGENCY_MENU
+)
 
+set "EMERG_ACT="
+set /p "EMERG_ACT=Select emergency option [0-9, I] (type and press ENTER): "
+set "EMERG_ACT=!EMERG_ACT: =!"
+
+if /i "!EMERG_ACT!"=="I" goto :CMD_LOAD_IRST
+if "!EMERG_ACT!"=="0" goto :FINISHED
 if "!EMERG_ACT!"=="1" goto :CMD_ARM_SAFEMODE
 if "!EMERG_ACT!"=="2" goto :CMD_DISARM_RESTORE
 if "!EMERG_ACT!"=="3" goto :CMD_DEFUSE_SERVICING
@@ -206,118 +259,176 @@ if "!EMERG_ACT!"=="5" goto :CMD_DISABLE_FILTERS
 if "!EMERG_ACT!"=="6" goto :CMD_BOOT_01
 if "!EMERG_ACT!"=="7" goto :CMD_RUN_ALL
 if "!EMERG_ACT!"=="8" ( cmd.exe & goto :CMD_EMERGENCY_MENU )
-if "!EMERG_ACT!"=="9" goto :CMD_BOOT_01
+if "!EMERG_ACT!"=="9" goto :CMD_REBOOT
+goto :CMD_EMERGENCY_MENU
+
+:DETECT_WINDRV
+set "WINDRV="
+for %%d in (C D E F G H I K L M N O P Q R S T U V W Y Z) do (
+    if not defined WINDRV (
+        if exist "%%d:\Windows\System32\ntoskrnl.exe" (
+            if /i not "%%d:"=="X:" set "WINDRV=%%d:"
+        ) else if exist "%%d:\Windows\System32\config\SYSTEM" (
+            if /i not "%%d:"=="X:" set "WINDRV=%%d:"
+        )
+    )
+)
+exit /b 0
+
+:CMD_LOAD_IRST
 echo.
 echo ===============================================================================
-echo  SURGICAL BOOT FIX ^& 0xc0000001 CLONED SYSTEM RESOLVER
+echo  INTEL VMD / IRST ON-DEMAND DRIVER LOADER ^& DISK RESCAN
 echo ===============================================================================
 echo.
+set "IRST_LOADED=0"
 
-set "CMD_01_SCRIPT="
-for %%s in (
-    "%~dp0FIX_BOOT_0xc0000001.cmd"
-    "%~dp0WINTools\FIX_BOOT_0xc0000001.cmd"
-    "%~dp0tools\MWBA\FIX_BOOT_0xc0000001.cmd"
-    "%~dp0..\FIX_BOOT_0xc0000001.cmd"
-    "%~d0\WINTools\FIX_BOOT_0xc0000001.cmd"
-    "%~d0\WINTools\tools\MWBA\FIX_BOOT_0xc0000001.cmd"
-    "%~d0\FIX_BOOT_0xc0000001.cmd"
-) do (
-    if not defined CMD_01_SCRIPT if exist "%%~fs" set "CMD_01_SCRIPT=%%~fs"
+echo [1/4] Scanning local USB and bench paths for Intel IRST/VMD INFs...
+for %%b in ("%~dp0." "%~dp0.." "%~dp0..\WINTools" "%~d0\WINTools" "%~d0\.") do (
+    for %%r in ("drivers\irst" "Drivers\Intel_IRST" "drivers\VMD" "IRST") do (
+        if exist "%%~fb\%%~r" (
+            for /r "%%~fb\%%~r" %%f in (iaStorVD.inf iaStorAC.inf) do (
+                echo   [*] drvload "%%~ff"
+                drvload "%%~ff"
+                if not errorlevel 1 set "IRST_LOADED=1"
+            )
+        )
+    )
 )
-
-if defined CMD_01_SCRIPT (
-    echo [*] Launching bundled 0xc0000001 surgical fix: !CMD_01_SCRIPT!
-    call "!CMD_01_SCRIPT!" %WINDRV%
-    pause
-    goto :CMD_EMERGENCY_MENU
-)
-
-set "ESP_DRV=S:"
-if not exist "!ESP_DRV!\EFI" (
-    echo [*] Mounting EFI System Partition to S:...
-    mountvol !ESP_DRV! /s >nul 2>&1
-    if not exist "!ESP_DRV!\" (
-        (
-            echo select disk 0
-            echo select partition 1
-            echo assign letter=S
-        ) | diskpart >nul 2>&1
+for %%d in (C D E F G H I K L M N O P Q R S T U V W Y Z) do (
+    for %%r in ("drivers\irst" "Drivers\Intel_IRST" "drivers\VMD" "IRST") do (
+        if exist "%%d:\%%~r" (
+            for /r "%%d:\%%~r" %%f in (iaStorVD.inf iaStorAC.inf) do (
+                echo   [*] drvload "%%~ff"
+                drvload "%%~ff"
+                if not errorlevel 1 set "IRST_LOADED=1"
+            )
+        )
     )
 )
 
-if not exist "!ESP_DRV!\" (
-    echo [-] Could not automatically mount EFI System Partition to S:.
-    echo     Please verify disk partitioning.
-    pause
-    goto :CMD_EMERGENCY_MENU
+call :RESCAN_AND_DETECT_WINDRV
+if defined WINDRV goto :IRST_DONE
+
+echo.
+echo [2/4] Manual IRST/VMD Driver Folder ^(Optional^):
+set "IRST_CUSTOM_DIR="
+set /p "IRST_CUSTOM_DIR=  Enter folder path with extracted IRST .inf files (or press ENTER to skip): "
+if defined IRST_CUSTOM_DIR (
+    set "IRST_CUSTOM_DIR=!IRST_CUSTOM_DIR:"=!"
+    if exist "!IRST_CUSTOM_DIR!" (
+        for /r "!IRST_CUSTOM_DIR!" %%f in (*.inf) do (
+            echo   [*] drvload "%%~ff"
+            drvload "%%~ff"
+            if not errorlevel 1 set "IRST_LOADED=1"
+        )
+        call :RESCAN_AND_DETECT_WINDRV
+        if defined WINDRV goto :IRST_DONE
+    ) else (
+        echo   [-] Folder not found: !IRST_CUSTOM_DIR!
+    )
 )
 
-echo [1/5] Purging Fast Startup dirty wake locks...
-if exist "%WINDRV%\hiberfil.sys" (
-    attrib -h -s -r "%WINDRV%\hiberfil.sys" >nul 2>&1
-    del /f /q "%WINDRV%\hiberfil.sys" >nul 2>&1
-    echo   [OK] Purged %WINDRV%\hiberfil.sys
-)
-if exist "%WINDRV%\DumpStack.log.tmp" del /f /q /a "%WINDRV%\DumpStack.log.tmp" >nul 2>&1
-
-echo [2/5] Cleaning Stale BCD and Reconstructing UEFI Bootloader...
-if exist "!ESP_DRV!\EFI\Microsoft\Boot\BCD" (
-    attrib -h -s -r "!ESP_DRV!\EFI\Microsoft\Boot\BCD*" >nul 2>&1
-    del /f /q "!ESP_DRV!\EFI\Microsoft\Boot\BCD*" >nul 2>&1
-)
-if exist "!ESP_DRV!\EFI\Boot\bootx64.efi" (
-    attrib -h -s -r "!ESP_DRV!\EFI\Boot\bootx64.efi" >nul 2>&1
-    del /f /q "!ESP_DRV!\EFI\Boot\bootx64.efi" >nul 2>&1
-)
-bcdboot "%WINDRV%\Windows" /s !ESP_DRV! /f UEFI /v >nul 2>&1
-if !errorlevel! neq 0 (
-    bcdboot "%WINDRV%\Windows" /s !ESP_DRV! /f UEFI >nul 2>&1
-)
-echo   [OK] Fresh UEFI BCD created on !ESP_DRV!.
-
-echo [3/5] Synchronizing Universal UEFI Fallback (bootx64.efi)...
-if not exist "!ESP_DRV!\EFI\Boot" mkdir "!ESP_DRV!\EFI\Boot" >nul 2>&1
-if exist "!ESP_DRV!\EFI\Microsoft\Boot\bootmgfw.efi" (
-    copy /y "!ESP_DRV!\EFI\Microsoft\Boot\bootmgfw.efi" "!ESP_DRV!\EFI\Boot\bootx64.efi" >nul 2>&1
-    echo   [OK] Synced: !ESP_DRV!\EFI\Boot\bootx64.efi
-)
-
-echo [4/5] Defusing ResumeObject ^& Breaking Silent Reboot Loops...
-set "BCD_PATH=!ESP_DRV!\EFI\Microsoft\Boot\BCD"
-if exist "!BCD_PATH!" (
-    bcdedit /store "!BCD_PATH!" /deletevalue {default} resumeobject >nul 2>&1
-    bcdedit /store "!BCD_PATH!" /deletevalue {default} safeboot >nul 2>&1
-    bcdedit /store "!BCD_PATH!" /set {default} bootmenupolicy Legacy >nul 2>&1
-    bcdedit /store "!BCD_PATH!" /set {default} bootstatuspolicy displayallfailures >nul 2>&1
-    bcdedit /store "!BCD_PATH!" /set {default} recoveryenabled Yes >nul 2>&1
-    bcdedit /store "!BCD_PATH!" /set {bootmgr} timeout 10 >nul 2>&1
-    echo   [OK] BCD resilience flags applied.
-)
-
-echo [5/5] Disabling Silent AutoReboot ^& Priming Hardware Drivers...
-reg load HKLM\MWBA_SYS "%WINDRV%\Windows\System32\config\SYSTEM" >nul 2>&1
+echo.
+echo [3/4] Online On-Demand IRST Fallback...
+where curl.exe >nul 2>&1
 if not errorlevel 1 (
-    for %%s in (stornvme storahci iaStorVD iaStorAC iaStorV vmbus storflt) do (
-        reg add "HKLM\MWBA_SYS\ControlSet001\Services\%%s" /v "Start" /t REG_DWORD /d 0 /f >nul 2>&1
+    where tar.exe >nul 2>&1
+    if not errorlevel 1 (
+        set "DL_IRST=N"
+        where choice.exe >nul 2>&1
+        if not errorlevel 1 (
+            choice /c YN /n /m "  Download Intel IRST pack from WINTools GitHub now? [Y/N]: "
+            if not errorlevel 2 set "DL_IRST=Y"
+        ) else (
+            set /p "DL_IRST=  Download Intel IRST pack from WINTools GitHub now? [Y/N]: "
+        )
+        if /i "!DL_IRST!"=="Y" (
+            set "IRST_DL_DIR=%TEMP%\mwba_irst"
+            if not exist "!IRST_DL_DIR!" mkdir "!IRST_DL_DIR!" >nul 2>&1
+            echo   [*] Downloading WINTools archive...
+            curl.exe -L -s -o "!IRST_DL_DIR!\wintools.zip" "https://github.com/remarkablepc/WINTools/archive/refs/heads/main.zip"
+            if exist "!IRST_DL_DIR!\wintools.zip" (
+                echo   [*] Extracting drivers\irst...
+                tar.exe -xf "!IRST_DL_DIR!\wintools.zip" -C "!IRST_DL_DIR!" "WINTools-main/drivers/irst" >nul 2>&1
+                if exist "!IRST_DL_DIR!\WINTools-main\drivers\irst" (
+                    for /r "!IRST_DL_DIR!\WINTools-main\drivers\irst" %%f in (iaStorVD.inf iaStorAC.inf) do (
+                        echo   [*] drvload "%%~ff"
+                        drvload "%%~ff"
+                        if not errorlevel 1 set "IRST_LOADED=1"
+                    )
+                ) else (
+                    echo   [-] No drivers\irst folder found inside downloaded archive.
+                )
+            ) else (
+                echo   [-] Download failed ^(network/NIC may be unavailable in WinPE^).
+            )
+            call :RESCAN_AND_DETECT_WINDRV
+        )
+    ) else (
+        echo   [i] tar.exe not available; skipping online archive extraction.
     )
-    reg add "HKLM\MWBA_SYS\ControlSet001\Control\CrashControl" /v "AutoReboot" /t REG_DWORD /d 0 /f >nul 2>&1
-    reg add "HKLM\MWBA_SYS\ControlSet001\Services\intelppm" /v "Start" /t REG_DWORD /d 3 /f >nul 2>&1
-    reg add "HKLM\MWBA_SYS\ControlSet001\Services\amdppm" /v "Start" /t REG_DWORD /d 3 /f >nul 2>&1
-    reg unload HKLM\MWBA_SYS >nul 2>&1
-    echo   [OK] Storage drivers primed and AutoReboot disabled.
+) else (
+    echo   [i] curl.exe not available; skipping online download.
 )
 
+:IRST_DONE
 echo.
-echo [SUCCESS] Surgical boot fix for 0xc0000001 completed!
+echo [4/4] Finalizing Disk Detection...
+if defined WINDRV (
+    echo   [+] SUCCESS: Mounted Windows drive detected at !WINDRV!\Windows
+    if defined MWBA_PS1 if exist "!WINDRV!\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" (
+        "!WINDRV!\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -Command "exit 0" >nul 2>&1
+        if !ERRORLEVEL! EQU 0 (
+            echo   [+] Compatible PowerShell detected on !WINDRV!.
+            set "LAUNCH_PS=N"
+            where choice.exe >nul 2>&1
+            if not errorlevel 1 (
+                choice /c YN /n /m "  Launch full MWBA.ps1 now? [Y/N]: "
+                if not errorlevel 2 set "LAUNCH_PS=Y"
+            ) else (
+                set /p "LAUNCH_PS=  Launch full MWBA.ps1 now? [Y/N]: "
+            )
+            if /i "!LAUNCH_PS!"=="Y" (
+                "!WINDRV!\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "!MWBA_PS1!"
+                goto :FINISHED
+            )
+        )
+    )
+) else (
+    echo   [-] Offline Windows drive still not detected after IRST/rescan.
+    echo       Verify BIOS storage mode, BitLocker lock, or disk health via [8] Shell.
+)
 pause
 goto :CMD_EMERGENCY_MENU
 
-:CMD_REBOOT
-if "!EMERG_ACT!"=="0" goto :FINISHED
-goto :CMD_EMERGENCY_MENU
+:RESCAN_AND_DETECT_WINDRV
+(
+    echo automount enable
+    echo rescan
+) | diskpart >nul 2>&1
+call :DETECT_WINDRV
+if defined WINDRV exit /b 0
+for /l %%i in (0,1,3) do (
+    (
+        echo select disk %%i
+        echo online disk noerr
+        echo attributes disk clear readonly noerr
+    ) | diskpart >nul 2>&1
+)
+(
+    echo rescan
+) | diskpart >nul 2>&1
+call :DETECT_WINDRV
+exit /b 0
 
 :CMD_ARM_SAFEMODE
+if not defined WINDRV (
+    echo.
+    echo [-] No offline Windows drive detected. Press [I] to load Intel VMD/IRST and rescan disks first.
+    pause
+    goto :CMD_EMERGENCY_MENU
+)
 echo.
 echo [*] Arming Safe Mode Minimal and Legacy F8 menu in BCD...
 bcdedit /set {default} safeboot minimal >nul 2>&1
@@ -329,6 +440,12 @@ pause
 goto :CMD_EMERGENCY_MENU
 
 :CMD_DISARM_RESTORE
+if not defined WINDRV (
+    echo.
+    echo [-] No offline Windows drive detected. Press [I] to load Intel VMD/IRST and rescan disks first.
+    pause
+    goto :CMD_EMERGENCY_MENU
+)
 echo.
 echo [*] Disarming pending System Restore queues in %WINDRV%\System Volume Information...
 set "SRDIR=%WINDRV%\System Volume Information\SystemRestore"
@@ -366,6 +483,12 @@ pause
 goto :CMD_EMERGENCY_MENU
 
 :CMD_DEFUSE_SERVICING
+if not defined WINDRV (
+    echo.
+    echo [-] No offline Windows drive detected. Press [I] to load Intel VMD/IRST and rescan disks first.
+    pause
+    goto :CMD_EMERGENCY_MENU
+)
 echo.
 echo [*] Defusing servicing transactions in %WINDRV%\Windows\WinSxS...
 if exist "%WINDRV%\Windows\WinSxS\pending.xml" (
@@ -386,6 +509,12 @@ pause
 goto :CMD_EMERGENCY_MENU
 
 :CMD_PURGE_HIBER
+if not defined WINDRV (
+    echo.
+    echo [-] No offline Windows drive detected. Press [I] to load Intel VMD/IRST and rescan disks first.
+    pause
+    goto :CMD_EMERGENCY_MENU
+)
 echo.
 echo [*] Purging Fast Startup hibernation memory (%WINDRV%\hiberfil.sys)...
 if exist "%WINDRV%\hiberfil.sys" (
@@ -405,6 +534,12 @@ pause
 goto :CMD_EMERGENCY_MENU
 
 :CMD_DISABLE_FILTERS
+if not defined WINDRV (
+    echo.
+    echo [-] No offline Windows drive detected. Press [I] to load Intel VMD/IRST and rescan disks first.
+    pause
+    goto :CMD_EMERGENCY_MENU
+)
 echo.
 echo [*] Loading offline SYSTEM hive from %WINDRV%\Windows\System32\config\SYSTEM...
 reg load HKLM\MWBA_SYS "%WINDRV%\Windows\System32\config\SYSTEM" >nul 2>&1
@@ -446,6 +581,12 @@ pause
 goto :CMD_EMERGENCY_MENU
 
 :CMD_RUN_ALL
+if not defined WINDRV (
+    echo.
+    echo [-] No offline Windows drive detected. Press [I] to load Intel VMD/IRST and rescan disks first.
+    pause
+    goto :CMD_EMERGENCY_MENU
+)
 echo.
 echo ===============================================================================
 echo  RUNNING COMPLETE MWBA EMERGENCY TRIAGE ON %WINDRV%
@@ -539,6 +680,12 @@ pause
 goto :CMD_EMERGENCY_MENU
 
 :CMD_BOOT_01
+if not defined WINDRV (
+    echo.
+    echo [-] No offline Windows drive detected. Press [I] to load Intel VMD/IRST and rescan disks first.
+    pause
+    goto :CMD_EMERGENCY_MENU
+)
 echo.
 echo ===============================================================================
 echo  SURGICAL BOOT FIX ^& 0xc0000001 CLONED SYSTEM RESOLVER
