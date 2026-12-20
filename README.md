@@ -14,8 +14,8 @@
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Status](https://img.shields.io/badge/Status-Public%20Beta-brightgreen.svg)]()
 [![Tools](https://img.shields.io/badge/Explore%20Tools-RemarkablePC-0078D4?logo=github&logoColor=white)](https://github.com/remarkablepc)
-[![Say Thanks](https://img.shields.io/badge/Say%20Thanks-PayPal-00457C?logo=paypal&logoColor=white)](https://www.paypal.com/ncp/payment/EKH76RTYHH24S?uhm=MWBA)
-[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/remarkablepc?uhm=MWBA)
+[![Say Thanks](https://img.shields.io/badge/Say%20Thanks-PayPal-00457C?logo=paypal&logoColor=white)](https://www.paypal.com/ncp/payment/EKH76RTYHH24S?utm_source=MWBA)
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/remarkablepc?utm_source=MWBA)
 
 **MWBA (Make Windows Bootable Again)** is an automated, technician-grade offline Windows boot repair, forensic verification, and triage platform. It unites offline registry auditing, EFI/BCD reconstruction, filter driver sanitization, cryptographic catalog store repair, donor system transplants, and Hyper-V pass-through VM smoke testing into a single resilient, bipartisan recovery workflow.
 
@@ -160,7 +160,7 @@ MWBA deliberately avoids compiling scripts into `.exe` wrappers:
 
 ## 🔌 WINTools Two-Way Symmetrical On-Demand Bridge
 
-MWBA and **[WINTools](https://github.com/remarkablepc/WINTools)** form a seamless, decoupled technician pair:
+MWBA and **WINTools** *(companion RemarkablePC technician suite)* form a seamless, decoupled technician pair:
 * **WINTools ➔ MWBA**: WINTools Menu 6 (Tool #27 `winbootdoctor.ps1`) automatically discovers MWBA locally (`..\MWBA`, USB drives) or fetches it On Demand from GitHub for deep bootloader diagnostics.
 * **MWBA ➔ WINTools (Rebuild Handoff)**: When MWBA diagnoses that an unbootable OS has collapsed beyond offline repair (Stop-Loss Safeguard), MWBA discovers any attached Windows install media (`Find-WindowsSourceImage.ps1`) and offers an immediate **1-click handoff to WINTools Menu 6 (`winwimdeploy.ps1`)**.
 * **Zero-Transfer In-Place Rebuild**: Leaves `C:\Users` 100% in place, harvests third-party INF hardware drivers and Wi-Fi profiles, archives old system folders to `.old`, applies a fresh Windows image via DISM, and reinjects drivers for seamless first-boot recovery.
@@ -233,8 +233,8 @@ MWBA is **100% free and open source**.
 
 If this toolkit helped recover an unbootable system, rescued an emergency payroll drive, or saved you hours of manual bench troubleshooting, consider buying a coffee or sponsoring development:
 
-* **[☕ Say Thanks via PayPal](https://www.paypal.com/ncp/payment/EKH76RTYHH24S?uhm=MWBA)**
-* **[💖 Sponsor on GitHub Sponsors](https://github.com/sponsors/remarkablepc?uhm=MWBA)**
+* **[☕ Say Thanks via PayPal](https://www.paypal.com/ncp/payment/EKH76RTYHH24S?utm_source=MWBA)**
+* **[💖 Sponsor on GitHub Sponsors](https://github.com/sponsors/remarkablepc?utm_source=MWBA)**
 
 ---
 
