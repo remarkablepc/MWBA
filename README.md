@@ -11,7 +11,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20%7C%20Server-blue.svg)](https://microsoft.com)
 [![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207%2B-blue.svg)](https://microsoft.com/powershell)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Status](https://img.shields.io/badge/Status-Public%20Beta-brightgreen.svg)]()
 [![Tools](https://img.shields.io/badge/Explore%20Tools-RemarkablePC-0078D4?logo=github&logoColor=white)](https://github.com/remarkablepc)
 [![Say Thanks](https://img.shields.io/badge/Say%20Thanks-PayPal-00457C?logo=paypal&logoColor=white)](https://www.paypal.com/ncp/payment/EKH76RTYHH24S?utm_source=MWBA)
@@ -240,6 +240,6 @@ If this toolkit helped recover an unbootable system, rescued an emergency payrol
 
 ## 📄 License
 
-MWBA is licensed under the [MIT License](LICENSE).  
+MWBA is licensed under the [GNU General Public License v3.0](LICENSE).  
 Copyright (c) 2026 Remarkable PC / J. David Hewitt.
 
