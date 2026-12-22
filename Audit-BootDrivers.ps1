@@ -1,4 +1,4 @@
-#Requires -RunAsAdministrator
+﻿#Requires -RunAsAdministrator
 <#
 .SYNOPSIS
     Audit-BootDrivers.ps1 -- MWBA Offline Boot Driver & Registry Safety Auditor
@@ -379,6 +379,18 @@ function Analyze-Drivers {
                     }
                 }
 
+                $legacyBootUsb3 = @('iusb3hcs', 'iusb3xhc', 'iusb3hub', 'asmtxhci', 'nusb3xhc', 'etronxhci')
+                if ($legacyBootUsb3 -contains $baseName -or $legacyBootUsb3 -contains $leafName) {
+                    $suspicious += "Legacy Win7/8 OEM USB 3.0 Boot Bus Extender ($baseName, Start=$start) — causes 0x50 PAGE_FAULT / 0xc0000001 on modern hardware; inbox USBXHCI replaces it"
+                }
+
+                $legacyCloneCrashers = @('psadd', 'tvti2c', 'lbai', 'mv2', 'remotepcmirror', 'rawdisk3')
+                $quarantineRec = $false
+                if ($legacyCloneCrashers -contains $baseName -or $legacyCloneCrashers -contains $leafName) {
+                    $suspicious += "Legacy Win7/OEM/video-mirror/rawdisk boot crasher ($baseName, Start=$start) — known 0x50 PAGE_FAULT / boot-loop trigger on modern hardware"
+                    $quarantineRec = $true
+                }
+
                 $risk = if ($suspicious.Count -gt 0) { 'High' } else { 'Low' }
 
                 $entry = [ordered]@{
@@ -391,7 +403,7 @@ function Analyze-Drivers {
                     Signature             = $sigInfo
                     IsSecurityFilter      = $isSecFilter
                     FilterVendor          = $filterVendor
-                    QuarantineRecommended = $false
+                    QuarantineRecommended = $quarantineRec
                     Risk                  = $risk
                     SuspiciousReasons     = $suspicious
                     ActionTaken           = $null
@@ -422,6 +434,43 @@ function Analyze-Drivers {
     }
 
     return $findings
+}
+
+function Get-LatestMinidumpTriage {
+    param([string]$WindowsPath)
+    $results = @()
+    $dmpDir = Join-Path $WindowsPath 'Minidump'
+    if (-not (Test-Path $dmpDir)) { return $results }
+
+    $knownCrashers = @('psadd.sys', 'nypsadd.sys', 'mv2.sys', 'remotepcmirror.sys', 'rawdsk3.sys', 'iusb3hcs.sys', 'iusb3xhc.sys', 'iusb3hub.sys')
+    $dmps = Get-ChildItem -Path $dmpDir -Filter '*.dmp' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2
+    foreach ($dmp in $dmps) {
+        try {
+            $bytes = [System.IO.File]::ReadAllBytes($dmp.FullName)
+            if ($bytes.Length -lt 0x60) { continue }
+            $sig = [System.Text.Encoding]::ASCII.GetString($bytes, 0, 8)
+            if ($sig -ne 'PAGEDU64') { continue }
+            $bugCheck = [BitConverter]::ToUInt32($bytes, 0x38)
+            $p1 = [BitConverter]::ToUInt64($bytes, 0x40)
+            $p3 = [BitConverter]::ToUInt64($bytes, 0x50)
+            $utf16 = [System.Text.Encoding]::Unicode.GetString($bytes)
+            $flagged = @()
+            foreach ($kc in $knownCrashers) {
+                if ($utf16 -match [regex]::Escape($kc)) { $flagged += $kc }
+            }
+            $bcHex = '0x{0:X8}' -f $bugCheck
+            Write-Warn ("Minidump {0}: BugCheck={1} P1=0x{2:X} P3=0x{3:X} Flagged=[{4}]" -f $dmp.Name, $bcHex, $p1, $p3, ($flagged -join ', '))
+            $results += [ordered]@{
+                File           = $dmp.Name
+                LastWriteTime  = $dmp.LastWriteTime.ToString('o')
+                BugCheck       = $bcHex
+                Param1         = ('0x{0:X}' -f $p1)
+                Param3         = ('0x{0:X}' -f $p3)
+                FlaggedDrivers = $flagged
+            }
+        } catch {}
+    }
+    return $results
 }
 
 function Apply-DriverChanges {
@@ -557,6 +606,8 @@ try {
     Write-Host "=================================================================" -ForegroundColor Cyan
     Write-Host ""
 
+    $minidumpTriage = Get-LatestMinidumpTriage -WindowsPath $targetFull
+
     $manifest = [ordered]@{
         GeneratedAt = (Get-Date).ToString('o')
         Target      = $targetFull
@@ -564,6 +615,7 @@ try {
         Assessment  = $assessment
         TotalBootDrivers = $findings.Count
         FlaggedCount     = ($findings | Where-Object { $_.SuspiciousReasons.Count -gt 0 }).Count
+        MinidumpTriage   = $minidumpTriage
         Findings    = $findings
     }
 

@@ -143,6 +143,12 @@ if (Test-Path $hiberPath) {
         Write-MWBALog "Found dirty Fast-Startup wake lock: $hiberPath ($hiberSize GB)" "WARN" "Yellow"
         attrib.exe -h -s -r "$hiberPath" 2>$null | Out-Null
         Remove-Item -Path $hiberPath -Force -ErrorAction SilentlyContinue
+        if (Test-Path $hiberPath) {
+            & takeown.exe /f "$hiberPath" 2>$null | Out-Null
+            & icacls.exe "$hiberPath" /grant "Administrators:F" /grant "Everyone:F" 2>$null | Out-Null
+            & attrib.exe -h -s -r "$hiberPath" 2>$null | Out-Null
+            Remove-Item -Path $hiberPath -Force -ErrorAction SilentlyContinue
+        }
         if (-not (Test-Path $hiberPath)) {
             Write-MWBALog "[OK] Stale hiberfil.sys purged. Fast Startup hardware wake lock defused." "OK" "Green"
         } else {
@@ -169,6 +175,15 @@ if (Test-Path $bcdStore) {
     Copy-Item -Path $bcdStore -Destination "$bcdStore.bak_$runId" -Force -ErrorAction SilentlyContinue
     Remove-Item -Path "$bcdStore*" -Force -ErrorAction SilentlyContinue
     Write-MWBALog "Backed up and cleared stale BCD store with invalid disk signatures." "INFO" "DarkGray"
+}
+$efiBootStat = Join-Path $cleanEsp "EFI\Microsoft\Boot\BOOTSTAT.DAT"
+$winBootStat = Join-Path $TargetWindows "bootstat.dat"
+foreach ($bs in @($efiBootStat, $winBootStat)) {
+    if (Test-Path $bs) {
+        attrib.exe -h -s -r "$bs" 2>$null | Out-Null
+        Remove-Item -Path $bs -Force -ErrorAction SilentlyContinue
+        Write-MWBALog "Cleared stale boot status log: $bs" "INFO" "DarkGray"
+    }
 }
 
 Write-MWBALog "Executing: bcdboot.exe `"$TargetWindows`" /s $cleanEsp /f UEFI /p /v" "INFO" "Cyan"
@@ -200,16 +215,18 @@ if (Test-Path $bootmgfw) {
 Write-StepHeader "[4/5] Defusing BCD Resume Traps & Enabling Legacy F8 Boot Menu"
 if (Test-Path $bcdStore) {
     & bcdedit.exe /store "$bcdStore" /deletevalue "{default}" resumeobject 2>$null | Out-Null
+    & bcdedit.exe /store "$bcdStore" /deletevalue "{bootmgr}" resumeobject 2>$null | Out-Null
     & bcdedit.exe /store "$bcdStore" /deletevalue "{default}" safeboot 2>$null | Out-Null
     & bcdedit.exe /store "$bcdStore" /set "{default}" bootmenupolicy Legacy 2>$null | Out-Null
     & bcdedit.exe /store "$bcdStore" /set "{default}" bootstatuspolicy displayallfailures 2>$null | Out-Null
     & bcdedit.exe /store "$bcdStore" /set "{default}" recoveryenabled Yes 2>$null | Out-Null
+    & bcdedit.exe /store "$bcdStore" /set "{default}" bootlog Yes 2>$null | Out-Null
     & bcdedit.exe /store "$bcdStore" /set "{default}" testsigning No 2>$null | Out-Null
     & bcdedit.exe /store "$bcdStore" /set "{default}" nointegritychecks No 2>$null | Out-Null
     & bcdedit.exe /store "$bcdStore" /set "{bootmgr}" timeout 10 2>$null | Out-Null
     Write-MWBALog "[OK] Stripped stale hibernation resume pointers and safeboot loops." "OK" "Green"
     Write-MWBALog "[OK] Enabled Legacy F8 Boot Menu (bootmenupolicy Legacy)." "OK" "Green"
-    Write-MWBALog "[OK] Set bootstatuspolicy displayallfailures to stop silent reboots." "OK" "Green"
+    Write-MWBALog "[OK] Set bootstatuspolicy displayallfailures + bootlog Yes (ntbtlog.txt)." "OK" "Green"
 }
 
 # -----------------------------------------------------------------------------
@@ -238,6 +255,28 @@ if (Test-Path $sysHive) {
         $null = & reg.exe add "$hiveKey\ControlSet001\Services\intelppm" /v "Start" /t REG_DWORD /d 3 /f 2>&1
         $null = & reg.exe add "$hiveKey\ControlSet001\Services\amdppm" /v "Start" /t REG_DWORD /d 3 /f 2>&1
         Write-MWBALog "[OK] Neutralized CPU power drivers (intelppm, amdppm -> Demand Start)." "OK" "Green"
+
+        # Disable legacy Win7/8 OEM USB 3.0 Boot Bus Extender drivers (prevents 0x50 PAGE_FAULT / 0xc0000001 on modern hardware)
+        $legacyUsb3 = @("iusb3hcs", "iusb3xhc", "iusb3hub", "asmtxhci", "nusb3xhc", "EtronXHCI")
+        foreach ($drv in $legacyUsb3) {
+            $regPath = "$hiveKey\ControlSet001\Services\$drv"
+            $null = & reg.exe query "$regPath" 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                $null = & reg.exe add "$regPath" /v "Start" /t REG_DWORD /d 4 /f 2>&1
+                Write-MWBALog "[OK] Disabled legacy Win7/8 USB3 boot driver ($drv -> Start=4) to prevent 0x50/0xc0000001 BSOD." "OK" "Green"
+            }
+        }
+
+        # Disable legacy Win7/OEM/video-mirror/rawdisk clone crashers (0x50 PAGE_FAULT / boot-loop triggers)
+        $legacyCloneCrashers = @("psadd", "Tvti2c", "LBAI", "mv2", "RemotePCmirror", "RawDisk3")
+        foreach ($drv in $legacyCloneCrashers) {
+            $regPath = "$hiveKey\ControlSet001\Services\$drv"
+            $null = & reg.exe query "$regPath" 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                $null = & reg.exe add "$regPath" /v "Start" /t REG_DWORD /d 4 /f 2>&1
+                Write-MWBALog "[OK] Disabled legacy OEM/mirror/rawdisk boot crasher ($drv -> Start=4)." "OK" "Green"
+            }
+        }
 
         $null = & reg.exe unload "$hiveKey" 2>&1
         Write-MWBALog "[OK] Offline SYSTEM hive updated successfully." "OK" "Green"

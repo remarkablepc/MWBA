@@ -49,12 +49,31 @@ if not exist "!ESP_DRV!\EFI" (
     echo [*] Mounting EFI System Partition to S:...
     mountvol !ESP_DRV! /s >nul 2>&1
     if not exist "!ESP_DRV!\" (
-        echo [-] mountvol S: /s failed, attempting diskpart...
-        (
-            echo select disk 0
-            echo select partition 1
-            echo assign letter=S
-        ) | diskpart >nul 2>&1
+        echo [-] mountvol S: /s failed, scanning Disk 0 partitions for EFI System ^(FAT32^)...
+        set "ESP_PART="
+        for /f "tokens=2,3" %%a in ('^(echo select disk 0 ^& echo list part^) ^| diskpart ^| findstr /i "System"') do (
+            if "%%a" neq "" if not defined ESP_PART set "ESP_PART=%%a"
+        )
+        if not defined ESP_PART (
+            for /f "tokens=2,3,4,5" %%a in ('^(echo list vol^) ^| diskpart ^| findstr /i "FAT32"') do (
+                if "%%b" neq "FAT32" if "%%c"=="FAT32" set "ESP_VOL=%%a"
+                if "%%b"=="FAT32" set "ESP_VOL=%%a"
+            )
+        )
+        if defined ESP_PART (
+            echo   [+] Found EFI System partition on Disk 0 Partition !ESP_PART!.
+            (
+                echo select disk 0
+                echo select partition !ESP_PART!
+                echo assign letter=S
+            ) | diskpart >nul 2>&1
+        ) else if defined ESP_VOL (
+            echo   [+] Found FAT32 volume !ESP_VOL!.
+            (
+                echo select volume !ESP_VOL!
+                echo assign letter=S
+            ) | diskpart >nul 2>&1
+        )
     )
 )
 
@@ -71,7 +90,17 @@ echo [1/5] Purging Dirty Fast-Startup ^& Hibernation Resume State...
 if exist "!OS_DRV!\hiberfil.sys" (
     attrib -h -s -r "!OS_DRV!\hiberfil.sys" >nul 2>&1
     del /f /q "!OS_DRV!\hiberfil.sys" >nul 2>&1
-    echo   [OK] Purged !OS_DRV!\hiberfil.sys ^(Fast Startup wake lock removed^).
+    if exist "!OS_DRV!\hiberfil.sys" (
+        takeown /f "!OS_DRV!\hiberfil.sys" >nul 2>&1
+        icacls "!OS_DRV!\hiberfil.sys" /grant Administrators:F /grant Everyone:F >nul 2>&1
+        attrib -h -s -r "!OS_DRV!\hiberfil.sys" >nul 2>&1
+        del /f /q "!OS_DRV!\hiberfil.sys" >nul 2>&1
+    )
+    if not exist "!OS_DRV!\hiberfil.sys" (
+        echo   [OK] Purged !OS_DRV!\hiberfil.sys ^(Fast Startup wake lock removed^).
+    ) else (
+        echo   [!] Warning: Could not delete locked !OS_DRV!\hiberfil.sys.
+    )
 ) else (
     echo   [OK] No dirty hiberfil.sys on !OS_DRV!.
 )
@@ -84,6 +113,16 @@ if exist "!ESP_DRV!\EFI\Microsoft\Boot\BCD" (
     attrib -h -s -r "!ESP_DRV!\EFI\Microsoft\Boot\BCD*" >nul 2>&1
     del /f /q "!ESP_DRV!\EFI\Microsoft\Boot\BCD*" >nul 2>&1
     echo   [OK] Removed stale BCD store with invalid disk/device mappings.
+)
+if exist "!ESP_DRV!\EFI\Microsoft\Boot\BOOTSTAT.DAT" (
+    attrib -h -s -r "!ESP_DRV!\EFI\Microsoft\Boot\BOOTSTAT.DAT" >nul 2>&1
+    del /f /q "!ESP_DRV!\EFI\Microsoft\Boot\BOOTSTAT.DAT" >nul 2>&1
+    echo   [OK] Cleared stale EFI BOOTSTAT.DAT.
+)
+if exist "!OS_DRV!\Windows\bootstat.dat" (
+    attrib -h -s -r "!OS_DRV!\Windows\bootstat.dat" >nul 2>&1
+    del /f /q "!OS_DRV!\Windows\bootstat.dat" >nul 2>&1
+    echo   [OK] Cleared stale OS bootstat.dat.
 )
 if exist "!ESP_DRV!\EFI\Boot\bootx64.efi" (
     attrib -h -s -r "!ESP_DRV!\EFI\Boot\bootx64.efi" >nul 2>&1
@@ -112,10 +151,12 @@ echo [4/5] Defusing ResumeObject ^& Breaking Silent Reboot Loops...
 set "BCD_PATH=!ESP_DRV!\EFI\Microsoft\Boot\BCD"
 if exist "!BCD_PATH!" (
     bcdedit /store "!BCD_PATH!" /deletevalue {default} resumeobject >nul 2>&1
+    bcdedit /store "!BCD_PATH!" /deletevalue {bootmgr} resumeobject >nul 2>&1
     bcdedit /store "!BCD_PATH!" /deletevalue {default} safeboot >nul 2>&1
     bcdedit /store "!BCD_PATH!" /set {default} bootmenupolicy Legacy >nul 2>&1
     bcdedit /store "!BCD_PATH!" /set {default} bootstatuspolicy displayallfailures >nul 2>&1
     bcdedit /store "!BCD_PATH!" /set {default} recoveryenabled Yes >nul 2>&1
+    bcdedit /store "!BCD_PATH!" /set {default} bootlog Yes >nul 2>&1
     bcdedit /store "!BCD_PATH!" /set {default} testsigning No >nul 2>&1
     bcdedit /store "!BCD_PATH!" /set {default} nointegritychecks No >nul 2>&1
     bcdedit /store "!BCD_PATH!" /set {bootmgr} timeout 10 >nul 2>&1
@@ -144,6 +185,14 @@ if %errorlevel% equ 0 (
     reg add "HKLM\CLONE_SYSTEM\ControlSet001\Services\intelppm" /v "Start" /t REG_DWORD /d 3 /f >nul 2>&1
     reg add "HKLM\CLONE_SYSTEM\ControlSet001\Services\amdppm" /v "Start" /t REG_DWORD /d 3 /f >nul 2>&1
     echo   [OK] Neutralized processor drivers (intelppm, amdppm -> Demand Start).
+
+    :: 7d. Disable known Win7/OEM/video-mirror/rawdisk clone crashers (0x50 PAGE_FAULT triggers)
+    for %%c in (psadd Tvti2c LBAI mv2 RemotePCmirror RawDisk3) do (
+        reg query "HKLM\CLONE_SYSTEM\ControlSet001\Services\%%c" >nul 2>&1 && (
+            reg add "HKLM\CLONE_SYSTEM\ControlSet001\Services\%%c" /v "Start" /t REG_DWORD /d 4 /f >nul 2>&1
+            echo   [OK] Disabled legacy clone crasher: %%c ^(Start=4^).
+        )
+    )
 
     reg unload HKLM\CLONE_SYSTEM >nul 2>&1
 ) else (
